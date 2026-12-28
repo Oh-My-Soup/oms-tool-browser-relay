@@ -23,7 +23,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Mutex, Semaphore, oneshot},
     task::JoinHandle,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_tungstenite::{
     accept_async_with_config,
@@ -47,8 +47,11 @@ pub const MAX_WS_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum concurrent client connections permitted per relay server instance (`CS-37`).
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 
-/// Maximum time allowed for an HTTP header or initial IPC auth frame (`CS-37`).
+/// Default maximum total time allowed for an HTTP header or initial IPC auth frame (`CS-37`).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound accepted for custom handshake timeout configuration (`CS-37`).
+const MAX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Transport binding configuration for [`RelayServer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,12 +124,29 @@ impl RelayServer {
         bridge: Arc<Mutex<RelayBridge>>,
         bearer_token: SessionBearerToken,
     ) -> Result<Self, RelayError> {
+        Self::start_with_handshake_timeout(transport, bridge, bearer_token, HANDSHAKE_TIMEOUT).await
+    }
+
+    /// Start a relay server bound to `transport` using an explicit [`SessionBearerToken`] and
+    /// bounded absolute handshake deadline (`1ms..=30s`, `CS-37`).
+    pub async fn start_with_handshake_timeout(
+        transport: RelayTransportConfig,
+        bridge: Arc<Mutex<RelayBridge>>,
+        bearer_token: SessionBearerToken,
+        handshake_timeout: Duration,
+    ) -> Result<Self, RelayError> {
+        if handshake_timeout.is_zero() || handshake_timeout > MAX_HANDSHAKE_TIMEOUT {
+            return Err(RelayError::InvalidArgument(format!(
+                "handshake timeout must be > 0 and <= {}s",
+                MAX_HANDSHAKE_TIMEOUT.as_secs()
+            )));
+        }
         match transport {
             RelayTransportConfig::LocalIpc { socket_path } => {
-                Self::start_local_ipc(socket_path, bridge, bearer_token)
+                Self::start_local_ipc(socket_path, bridge, bearer_token, handshake_timeout)
             }
             RelayTransportConfig::LoopbackTcp { port } => {
-                Self::start_loopback_tcp(port, bridge, bearer_token).await
+                Self::start_loopback_tcp(port, bridge, bearer_token, handshake_timeout).await
             }
         }
     }
@@ -135,6 +155,7 @@ impl RelayServer {
         socket_path: PathBuf,
         bridge: Arc<Mutex<RelayBridge>>,
         bearer_token: SessionBearerToken,
+        handshake_timeout: Duration,
     ) -> Result<Self, RelayError> {
         let mut listener = LocalListener::bind(&socket_path).map_err(|error| {
             RelayError::Transport(format!(
@@ -164,9 +185,14 @@ impl RelayServer {
                         let conn_token = task_token.clone();
                         tokio::spawn(async move {
                             let _guard = permit;
-                            if handle_local_ipc_connection(stream, conn_bridge, conn_token)
-                                .await
-                                .is_err()
+                            if handle_local_ipc_connection(
+                                stream,
+                                conn_bridge,
+                                conn_token,
+                                handshake_timeout,
+                            )
+                            .await
+                            .is_err()
                             {}
                         });
                     }
@@ -187,6 +213,7 @@ impl RelayServer {
         port: u16,
         bridge: Arc<Mutex<RelayBridge>>,
         bearer_token: SessionBearerToken,
+        handshake_timeout: Duration,
     ) -> Result<Self, RelayError> {
         // Bind strictly to 127.0.0.1 (never 0.0.0.0 or external interfaces, B5).
         let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
@@ -222,9 +249,9 @@ impl RelayServer {
                             let _guard = permit;
                             if handle_loopback_tcp_connection(
                                 stream,
-                                local_addr,
                                 conn_bridge,
                                 conn_token,
+                                handshake_timeout,
                             )
                             .await
                             .is_err()
@@ -282,9 +309,10 @@ async fn handle_local_ipc_connection(
     mut stream: LocalStream,
     bridge: Arc<Mutex<RelayBridge>>,
     bearer_token: SessionBearerToken,
+    handshake_timeout: Duration,
 ) -> Result<(), RelayError> {
     let auth_bytes = timeout(
-        HANDSHAKE_TIMEOUT,
+        handshake_timeout,
         read_native_frame(&mut stream, MAX_NATIVE_MESSAGE_BYTES),
     )
     .await
@@ -364,11 +392,22 @@ struct ParsedHttpHead {
     raw_bytes: Vec<u8>,
 }
 
-async fn read_http_head(stream: &mut TcpStream) -> Result<ParsedHttpHead, RelayError> {
+async fn read_http_head(
+    stream: &mut TcpStream,
+    handshake_timeout: Duration,
+) -> Result<ParsedHttpHead, RelayError> {
+    let deadline = Instant::now()
+        .checked_add(handshake_timeout)
+        .ok_or_else(|| RelayError::InvalidArgument("handshake timeout overflow".to_owned()))?;
     let mut raw_bytes = Vec::with_capacity(1024);
     let mut chunk = [0_u8; 1024];
     let header_end = loop {
-        let read_count = timeout(HANDSHAKE_TIMEOUT, stream.read(&mut chunk))
+        if Instant::now() >= deadline {
+            return Err(RelayError::Transport(
+                "HTTP header read timed out".to_owned(),
+            ));
+        }
+        let read_count = timeout_at(deadline, stream.read(&mut chunk))
             .await
             .map_err(|_| RelayError::Transport("HTTP header read timed out".to_owned()))?
             .map_err(|error| RelayError::Transport(format!("HTTP read failed: {error}")))?;
@@ -443,11 +482,11 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 
 async fn handle_loopback_tcp_connection(
     mut stream: TcpStream,
-    local_addr: SocketAddr,
     bridge: Arc<Mutex<RelayBridge>>,
     bearer_token: SessionBearerToken,
+    handshake_timeout: Duration,
 ) -> Result<(), RelayError> {
-    let head = match read_http_head(&mut stream).await {
+    let head = match read_http_head(&mut stream, handshake_timeout).await {
         Ok(parsed) => parsed,
         Err(RelayError::FrameTooLarge { .. }) => {
             write_http_response(&mut stream, 431, "Request Header Fields Too Large", "{}").await?;
@@ -520,8 +559,7 @@ async fn handle_loopback_tcp_connection(
         "/json/version" => {
             let (ready, body) = {
                 let guard = bridge.lock().await;
-                let ws_url = format!("ws://{local_addr}/cdp");
-                (guard.is_ready(), guard.version_info(&ws_url).to_string())
+                (guard.is_ready(), guard.version_info().to_string())
             };
             if ready {
                 write_http_response(&mut stream, 200, "OK", &body).await?;

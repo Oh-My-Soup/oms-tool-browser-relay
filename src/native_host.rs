@@ -327,7 +327,7 @@ impl NativeMessagingHost {
                     },
                 )
                 .await?;
-                self.serve_panel_open_loop(reader, writer, &mut chunk_seq)
+                serve_panel_open_loop(self.config.max_frame_bytes, reader, writer, &mut chunk_seq)
                     .await
             }
             NativeHostInbound::Rpc { .. }
@@ -420,86 +420,72 @@ impl NativeMessagingHost {
         }
         Ok(())
     }
+}
 
-    async fn serve_panel_open_loop<R, W>(
-        &self,
-        reader: &mut R,
-        writer: &mut W,
-        chunk_seq: &mut u64,
-    ) -> Result<(), RelayError>
-    where
-        R: AsyncRead + Unpin,
-        W: AsyncWrite + Unpin,
-    {
-        while let Some(raw) = read_native_frame(reader, self.config.max_frame_bytes).await? {
-            let inbound: NativeHostInbound = serde_json::from_slice(&raw).map_err(|error| {
-                RelayError::Protocol(format!("malformed native messaging frame: {error}"))
-            })?;
-            match inbound {
-                NativeHostInbound::Ping => {}
-                NativeHostInbound::Relay { line } => {
-                    let message: RelayProtocolMessage =
-                        serde_json::from_str(&line).map_err(|error| {
-                            RelayError::Protocol(format!("malformed relay line JSON: {error}"))
-                        })?;
-                    let (reply, outbound) = {
-                        let mut guard = self.bridge.lock().await;
-                        let reply = guard.handle_extension_message(message)?;
-                        let outbound = guard.drain_outbound();
-                        (reply, outbound)
-                    };
-                    if let Some(resp) = reply {
-                        let json_line = serde_json::to_string(&resp).map_err(|error| {
-                            RelayError::Protocol(format!("failed serializing relay reply: {error}"))
-                        })?;
-                        send_chunked_line(writer, true, &json_line, chunk_seq).await?;
-                    }
-                    for out_msg in outbound {
-                        let json_line = serde_json::to_string(&out_msg).map_err(|error| {
-                            RelayError::Protocol(format!(
-                                "failed serializing outbound RPC: {error}"
-                            ))
-                        })?;
-                        send_chunked_line(writer, true, &json_line, chunk_seq).await?;
-                    }
-                }
-                NativeHostInbound::Rpc { line } => {
-                    // Enforce RFC-0001 R16: Chrome side panel is strictly untrusted UI and MUST
-                    // NEVER submit approval decisions or capability grants over RPC!
-                    let parsed: Value = serde_json::from_str(&line).map_err(|error| {
-                        RelayError::Protocol(format!("malformed side-panel RPC JSON: {error}"))
-                    })?;
-                    let op_name = parsed
-                        .get("type")
-                        .or_else(|| parsed.get("op"))
-                        .or_else(|| parsed.get("method"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    enforce_r16_panel_isolation(op_name, Some(&parsed))?;
-                    let ack = serde_json::json!({
-                        "type": "panel_ack",
-                        "approval_authority": "none",
-                        "accepted": true,
-                    })
-                    .to_string();
-                    send_chunked_line(writer, false, &ack, chunk_seq).await?;
-                }
-                NativeHostInbound::Open { .. } | NativeHostInbound::Link { .. } => {
-                    return Err(RelayError::Protocol(
-                        "open port does not accept nested `open` or `link` frames".to_owned(),
-                    ));
-                }
+/// Serve the untrusted Chrome side-panel `open` port (`R16`).
+///
+/// Structurally isolated from [`RelayBridge`]: only `rpc` (validated by
+/// [`enforce_r16_panel_isolation`]) and `ping` frames are accepted; `relay`, `open`, and `link`
+/// frames are rejected fail-closed so the side panel can never inject extension-channel events
+/// into a shared bridge.
+async fn serve_panel_open_loop<R, W>(
+    max_frame_bytes: usize,
+    reader: &mut R,
+    writer: &mut W,
+    chunk_seq: &mut u64,
+) -> Result<(), RelayError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    while let Some(raw) = read_native_frame(reader, max_frame_bytes).await? {
+        let inbound: NativeHostInbound = serde_json::from_slice(&raw).map_err(|error| {
+            RelayError::Protocol(format!("malformed native messaging frame: {error}"))
+        })?;
+        match inbound {
+            NativeHostInbound::Ping => {}
+            NativeHostInbound::Rpc { line } => {
+                // Enforce RFC-0001 R16: Chrome side panel is strictly untrusted UI and MUST
+                // NEVER submit approval decisions or capability grants over RPC!
+                let parsed: Value = serde_json::from_str(&line).map_err(|error| {
+                    RelayError::Protocol(format!("malformed side-panel RPC JSON: {error}"))
+                })?;
+                let op_name = parsed
+                    .get("type")
+                    .or_else(|| parsed.get("op"))
+                    .or_else(|| parsed.get("method"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                enforce_r16_panel_isolation(op_name, Some(&parsed))?;
+                let ack = serde_json::json!({
+                    "type": "panel_ack",
+                    "approval_authority": "none",
+                    "accepted": true,
+                })
+                .to_string();
+                send_chunked_line(writer, false, &ack, chunk_seq).await?;
+            }
+            NativeHostInbound::Relay { .. } => {
+                return Err(RelayError::ApprovalAuthorityViolation(
+                    "open side-panel port only accepts `rpc` and `ping`; `relay` frames are rejected across the R16 boundary"
+                        .to_owned(),
+                ));
+            }
+            NativeHostInbound::Open { .. } | NativeHostInbound::Link { .. } => {
+                return Err(RelayError::Protocol(
+                    "open port only accepts `rpc` and `ping` messages".to_owned(),
+                ));
             }
         }
-        send_outbound(
-            writer,
-            &NativeHostOutbound::Exit {
-                code: Some(0),
-                stderr: String::new(),
-            },
-        )
-        .await
     }
+    send_outbound(
+        writer,
+        &NativeHostOutbound::Exit {
+            code: Some(0),
+            stderr: String::new(),
+        },
+    )
+    .await
 }
 
 fn verify_open_cwd(cwd: &Path) -> Result<(), RelayError> {

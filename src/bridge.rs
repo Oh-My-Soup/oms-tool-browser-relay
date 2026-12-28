@@ -190,14 +190,17 @@ impl RelayBridge {
         self.outbound_messages.drain(..).collect()
     }
 
-    /// Build Chrome-compatible `/json/version` discovery metadata for the relay server.
-    pub fn version_info(&self, ws_debugger_url: &str) -> Value {
+    /// Build discovery metadata for the relay server's `/json/version` endpoint.
+    ///
+    /// Intentionally omits `webSocketDebuggerUrl` because the relay server does not expose a raw
+    /// CDP `WebSocket` route; browser actions flow through the capability-fenced [`RelayBridge`]
+    /// and the authenticated `/ext` extension channel.
+    pub fn version_info(&self) -> Value {
         match &self.browser_info {
             Some(info) => json!({
                 "Browser": info.browser_version,
                 "Protocol-Version": "1.3",
                 "User-Agent": info.user_agent,
-                "webSocketDebuggerUrl": ws_debugger_url,
                 "omsRelayReady": true,
             }),
             None => json!({
@@ -242,7 +245,21 @@ impl RelayBridge {
                     omp_version,
                     oms_build,
                 });
+                self.extension_busy = false;
+                let stale_tabs: Vec<u64> = self
+                    .tabs
+                    .keys()
+                    .copied()
+                    .chain(self.ownership.attached_tab_ids())
+                    .collect();
+                for tab_id in stale_tabs {
+                    let _was_attached = self.ownership.remove_tab(tab_id);
+                    self.clear_detached_tab_state(tab_id);
+                }
                 self.tabs.clear();
+                self.snapshots.clear();
+                self.teach = None;
+                self.gif = None;
                 for tab in tabs {
                     self.ingest_tab_snapshot(tab)?;
                 }
@@ -254,28 +271,13 @@ impl RelayBridge {
             }
             RelayProtocolMessage::TabRemoved { tab_id } => {
                 self.tabs.remove(&tab_id);
-                self.snapshots.remove(&tab_id);
-                self.downloads.disarm_tab(tab_id);
                 let _was_attached = self.ownership.remove_tab(tab_id);
-                if self
-                    .teach
-                    .as_ref()
-                    .is_some_and(|session| session.tab_id == tab_id)
-                {
-                    self.teach = None;
-                }
-                if self
-                    .gif
-                    .as_ref()
-                    .is_some_and(|session| session.tab_id == tab_id)
-                {
-                    self.gif = None;
-                }
+                self.clear_detached_tab_state(tab_id);
                 Ok(None)
             }
             RelayProtocolMessage::Detached { tab_id, .. } => {
                 self.ownership.detach_tab(tab_id);
-                self.downloads.disarm_tab(tab_id);
+                self.clear_detached_tab_state(tab_id);
                 Ok(None)
             }
             RelayProtocolMessage::Download { download, tab_id } => {
@@ -325,6 +327,15 @@ impl RelayBridge {
                         reason: "snapshot rejected for unattached tab".to_owned(),
                     });
                 };
+                let current_origin = self.policy.validate_tab_url(&tab.url)?;
+                if current_origin != attached.authorized_origin {
+                    self.ownership.detach_tab(tab_id);
+                    self.clear_detached_tab_state(tab_id);
+                    return Err(RelayError::OriginNotGranted {
+                        origin: current_origin.as_str().to_owned(),
+                        url: redact_sensitive_url(&tab.url),
+                    });
+                }
                 let snap = TabContentSnapshot {
                     tab,
                     authorized_origin: attached.authorized_origin.as_str().to_owned(),
@@ -390,14 +401,17 @@ impl RelayBridge {
     ) -> Result<AttachedTabState, RelayError> {
         self.policy
             .authorize_relay_access(relay_endpoint, granted_capabilities)?;
-        let tab = self
-            .tabs
-            .get(&tab_id)
-            .cloned()
-            .ok_or_else(|| RelayError::NotFound(format!("Chrome tab {tab_id} not found")))?;
+        let tab = self.require_tab(tab_id)?;
         let attached = self
             .ownership
             .attach_tab(&tab, &self.policy, granted_capabilities)?;
+        if self
+            .snapshots
+            .get(&tab_id)
+            .is_some_and(|cached| cached.authorized_origin != attached.authorized_origin.as_str())
+        {
+            self.snapshots.remove(&tab_id);
+        }
         self.downloads.arm_tab(tab_id, now_unix_ms());
         self.enqueue_rpc(RelayRpcOp::Attach {
             tab_id,
@@ -416,21 +430,7 @@ impl RelayBridge {
         self.policy
             .authorize_relay_access(relay_endpoint, granted_capabilities)?;
         let was_attached = self.ownership.detach_tab(tab_id).is_some();
-        self.downloads.disarm_tab(tab_id);
-        if self
-            .teach
-            .as_ref()
-            .is_some_and(|session| session.tab_id == tab_id)
-        {
-            self.teach = None;
-        }
-        if self
-            .gif
-            .as_ref()
-            .is_some_and(|session| session.tab_id == tab_id)
-        {
-            self.gif = None;
-        }
+        self.clear_detached_tab_state(tab_id);
         if was_attached {
             self.enqueue_rpc(RelayRpcOp::Detach { tab_id });
         }
@@ -447,24 +447,23 @@ impl RelayBridge {
     ) -> Result<TabContentSnapshot, RelayError> {
         self.policy
             .authorize_relay_access(relay_endpoint, granted_capabilities)?;
-        let tab = self
-            .tabs
-            .get(&tab_id)
-            .cloned()
-            .ok_or_else(|| RelayError::NotFound(format!("Chrome tab {tab_id} not found")))?;
-        let attached =
-            self.ownership
-                .revalidate_attached_tab(&tab, &self.policy, granted_capabilities)?;
+        let tab = self.require_tab(tab_id)?;
+        let attached = self.revalidate_attached_or_clear(&tab, granted_capabilities)?;
         self.downloads.arm_tab(tab_id, now_unix_ms());
         self.enqueue_rpc(RelayRpcOp::Snapshot { tab_id });
 
-        let snapshot = if let Some(cached) = self.snapshots.get(&tab_id) {
-            let mut refreshed = cached.clone();
+        let cached = match self.snapshots.get(&tab_id) {
+            Some(existing) if existing.authorized_origin == attached.authorized_origin.as_str() => {
+                Some(existing.clone())
+            }
+            Some(_) => {
+                self.snapshots.remove(&tab_id);
+                None
+            }
+            None => None,
+        };
+        let snapshot = if let Some(mut refreshed) = cached {
             refreshed.tab = tab;
-            attached
-                .authorized_origin
-                .as_str()
-                .clone_into(&mut refreshed.authorized_origin);
             refreshed.redacted()
         } else {
             TabContentSnapshot {
@@ -498,14 +497,8 @@ impl RelayBridge {
                 "a Teach recording is already active; stop it before starting another".to_owned(),
             ));
         }
-        let tab = self
-            .tabs
-            .get(&tab_id)
-            .cloned()
-            .ok_or_else(|| RelayError::NotFound(format!("Chrome tab {tab_id} not found")))?;
-        let _attached =
-            self.ownership
-                .revalidate_attached_tab(&tab, &self.policy, granted_capabilities)?;
+        let tab = self.require_tab(tab_id)?;
+        let _attached = self.revalidate_attached_or_clear(&tab, granted_capabilities)?;
 
         self.teach = Some(ActiveTeachSession {
             tab_id,
@@ -530,13 +523,8 @@ impl RelayBridge {
     ) -> Result<TeachRecordingSummary, RelayError> {
         self.policy
             .authorize_relay_access(relay_endpoint, granted_capabilities)?;
-        let tab =
-            self.tabs.get(&step.tab_id).cloned().ok_or_else(|| {
-                RelayError::NotFound(format!("Chrome tab {} not found", step.tab_id))
-            })?;
-        let _attached =
-            self.ownership
-                .revalidate_attached_tab(&tab, &self.policy, granted_capabilities)?;
+        let tab = self.require_tab(step.tab_id)?;
+        let _attached = self.revalidate_attached_or_clear(&tab, granted_capabilities)?;
         if let Some(ref url) = step.url {
             let _origin = self
                 .policy
@@ -616,14 +604,8 @@ impl RelayBridge {
                 "a GIF capture session is already active; export or stop it first".to_owned(),
             ));
         }
-        let tab = self
-            .tabs
-            .get(&tab_id)
-            .cloned()
-            .ok_or_else(|| RelayError::NotFound(format!("Chrome tab {tab_id} not found")))?;
-        let _attached =
-            self.ownership
-                .revalidate_attached_tab(&tab, &self.policy, granted_capabilities)?;
+        let tab = self.require_tab(tab_id)?;
+        let _attached = self.revalidate_attached_or_clear(&tab, granted_capabilities)?;
         self.gif = Some(ActiveGifSession {
             tab_id,
             frames: Vec::new(),
@@ -649,14 +631,8 @@ impl RelayBridge {
     ) -> Result<GifCaptureSummary, RelayError> {
         self.policy
             .authorize_relay_access(relay_endpoint, granted_capabilities)?;
-        let tab = self
-            .tabs
-            .get(&tab_id)
-            .cloned()
-            .ok_or_else(|| RelayError::NotFound(format!("Chrome tab {tab_id} not found")))?;
-        let _attached =
-            self.ownership
-                .revalidate_attached_tab(&tab, &self.policy, granted_capabilities)?;
+        let tab = self.require_tab(tab_id)?;
+        let _attached = self.revalidate_attached_or_clear(&tab, granted_capabilities)?;
         self.ingest_gif_frame(tab_id, frame)?;
         let count = self.gif.as_ref().map_or(0, |session| session.frames.len());
         Ok(GifCaptureSummary {
@@ -679,22 +655,25 @@ impl RelayBridge {
     ) -> Result<(GifCaptureSummary, Vec<u8>), RelayError> {
         self.policy
             .authorize_relay_access(relay_endpoint, granted_capabilities)?;
+        let tab_id = self
+            .gif
+            .as_ref()
+            .ok_or_else(|| {
+                RelayError::Conflict(
+                    "no active GIF capture session; call `gif_capture` with op=`start` first"
+                        .to_owned(),
+                )
+            })?
+            .tab_id;
+        let tab = self.require_tab(tab_id)?;
+        let _attached = self.revalidate_attached_or_clear(&tab, granted_capabilities)?;
+
         let Some(session) = self.gif.as_ref() else {
             return Err(RelayError::Conflict(
                 "no active GIF capture session; call `gif_capture` with op=`start` first"
                     .to_owned(),
             ));
         };
-        let tab_id = session.tab_id;
-        let tab = self
-            .tabs
-            .get(&tab_id)
-            .cloned()
-            .ok_or_else(|| RelayError::NotFound(format!("Chrome tab {tab_id} not found")))?;
-        let _attached =
-            self.ownership
-                .revalidate_attached_tab(&tab, &self.policy, granted_capabilities)?;
-
         let gif_bytes = encode_gif89a(&session.frames, self.max_gif_bytes)?;
         let sha256_hex = hex::encode(Sha256::digest(&gif_bytes));
         let frame_count = session.frames.len();
@@ -835,6 +814,51 @@ impl RelayBridge {
         });
     }
 
+    fn require_tab(&self, tab_id: u64) -> Result<TabSnapshot, RelayError> {
+        self.tabs
+            .get(&tab_id)
+            .cloned()
+            .ok_or_else(|| RelayError::NotFound(format!("Chrome tab {tab_id} not found")))
+    }
+
+    fn clear_detached_tab_state(&mut self, tab_id: u64) {
+        self.snapshots.remove(&tab_id);
+        self.downloads.disarm_tab(tab_id);
+        if self
+            .teach
+            .as_ref()
+            .is_some_and(|session| session.tab_id == tab_id)
+        {
+            self.teach = None;
+        }
+        if self
+            .gif
+            .as_ref()
+            .is_some_and(|session| session.tab_id == tab_id)
+        {
+            self.gif = None;
+        }
+    }
+
+    fn revalidate_attached_or_clear(
+        &mut self,
+        tab: &TabSnapshot,
+        granted_capabilities: &[CapabilitySpec],
+    ) -> Result<AttachedTabState, RelayError> {
+        match self
+            .ownership
+            .revalidate_attached_tab(tab, &self.policy, granted_capabilities)
+        {
+            Ok(attached) => Ok(attached),
+            Err(error) => {
+                if !self.ownership.is_attached(tab.tab_id) {
+                    self.clear_detached_tab_state(tab.tab_id);
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn ingest_tab_snapshot(&mut self, tab: TabSnapshot) -> Result<(), RelayError> {
         if !self.tabs.contains_key(&tab.tab_id) && self.tabs.len() >= MAX_TRACKED_TABS {
             return Err(RelayError::LimitExceeded {
@@ -846,22 +870,15 @@ impl RelayBridge {
             .record_tab(tab.tab_id, &tab.url, tab.opener_tab_id);
         let revoked = self.ownership.observe_tab(&tab, &self.policy);
         if revoked.is_some() {
-            self.downloads.disarm_tab(tab.tab_id);
+            self.clear_detached_tab_state(tab.tab_id);
             self.enqueue_rpc(RelayRpcOp::Detach { tab_id: tab.tab_id });
-            if self
-                .teach
-                .as_ref()
-                .is_some_and(|session| session.tab_id == tab.tab_id)
-            {
-                self.teach = None;
-            }
-            if self
-                .gif
-                .as_ref()
-                .is_some_and(|session| session.tab_id == tab.tab_id)
-            {
-                self.gif = None;
-            }
+        } else if self.snapshots.get(&tab.tab_id).is_some_and(|cached| {
+            !self
+                .policy
+                .validate_tab_url(&tab.url)
+                .is_ok_and(|origin| cached.authorized_origin == origin.as_str())
+        }) {
+            self.snapshots.remove(&tab.tab_id);
         }
         self.tabs.insert(tab.tab_id, tab);
         Ok(())
